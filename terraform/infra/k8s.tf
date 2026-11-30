@@ -87,6 +87,10 @@ resource "oci_containerengine_node_pool" "k8s_node_pool" {
 
     boot_volume_size_in_gbs = 100
   }
+
+  # node_pool_cycling_details and node_eviction_node_pool_settings are
+  # Enhanced-cluster-only features; this Basic (free) cluster rejects them.
+
   initial_node_labels {
     key   = "name"
     value = "k8s-cluster"
