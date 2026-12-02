@@ -312,35 +312,55 @@ The commands should be executed inside [terraform/infra/](terraform/infra)
 ❯ oci ce cluster get --cluster-id $(terraform output --raw k8s_cluster_id) | jq -r '.data."available-kubernetes-upgrades"'
 
 # update the cluster version with the information from above
-❯ sed -i '' 's/default = "'$(terraform output --raw kubernetes_version)'"/default = "v1.31.1"/' _variables.tf
+❯ sed -i '' 's/default = "'$(terraform output --raw kubernetes_version)'"/default = "v1.36.4"/' _variables.tf
 
 # upgrade the controlplane and the nodepool & images
 # this shouldn't roll the nodes and might take around 10mins
 ❯ terraform apply
 ```
- To roll the nodes, i cordon & drain the k8s node:
+The cluster is a **Basic cluster** (free), so automated node cycling is not
+available — workers are rolled manually, one at a time, via the OKE
+`DeleteNode` API. The public oci-cli has no `ce node` subcommand, so we call it
+with `raw-request`. The full runbook (Longhorn waits, pitfalls, ghost-node
+cleanup) lives in [docs/upgrading-kubernetes.md](docs/upgrading-kubernetes.md).
+
+Short version, repeat per node:
 ```
-❯ k drain <k8s-node-name> --force --ignore-daemonsets --delete-emptydir-data
+# map k8s node names (private IPs) to instance OCIDs
+❯ oci ce node-pool get --node-pool-id $(terraform output --raw node_pool_id) \
+    --query 'data.nodes[].{name:name,id:id,ip:"private-ip",version:"kubernetes-version",state:"lifecycle-state"}' --output table
+
 ❯ k cordon <k8s-node-name>
-```
-A node deletion in k8s doesn't trigger a change in the `nodepool`. For that, we
-need to terminate the correct instance. But i haven't figured out how to delete the -
-currently cordoned - node, only using `oci`.
+❯ k drain <k8s-node-name> --force --ignore-daemonsets --delete-emptydir-data
 
-So, login to the webui -> Oke Cluster -> Node pool and check for the right
-instance by looking at the private_ip and copy the id.
+# delete the node via OKE; isDecrementSize=false keeps the pool size and
+# makes OKE launch a replacement with the new image automatically
+❯ oci raw-request --http-method DELETE \
+    --target-uri "https://containerengine.us-ashburn-1.oci.oraclecloud.com/20180222/nodePools/$(terraform output --raw node_pool_id)/node/<instance-ocid>?isDecrementSize=false"
+```
+Wait until the replacement node is `Ready` on the new version (A1 launches can
+take up to ~40min due to capacity), then wait for longhorn to rebuild the replicas:
+```
+# wait until all attached volumes are healthy again
+❯ k -n longhorn get volumes.longhorn.io -w
+```
+Only then repeat for the second node. With 2 replicas on 2 nodes, deleting the
+second node before the rebuild finishes destroys the last healthy replica.
 
-Now terminate that instance:
-```
-❯ oci compute instance terminate --force --instance-id <oidc.id>
-```
-This triggers a node recreation. Now wait till the node is Ready; And then wait for
-longhorn to sync the volumes.
-```
-# wait until all volumes are healthy again
-❯ k get -w volumes.longhorn.io -A
-```
-Repeat the cordon/drain/terminate for the second node.
+> [!WARNING]
+> Don't use `kubectl delete node` (it doesn't terminate the instance) and don't
+> omit `isDecrementSize=false` — the default shrinks the pool instead of
+> replacing the node (fix with `oci ce node-pool update --size 2 --force`).
+
+### OKE Upgrade 1.36.4
+First upgrade done fully via CLI, no webui needed: `DeleteNode` through
+`oci raw-request` with `isDecrementSize=false` replaces each node in-place.
+Learned the hard way that the default decrements the pool size (no replacement),
+that the flag is `--target-uri` and the path uses singular `/node/`. Also cleaned
+up the ghost Longhorn nodes afterwards; the webhook requires `allowScheduling=false`
+and zero replicas before it lets you delete a dead node. Details in the
+[runbook](docs/upgrading-kubernetes.md).
+
 ### OKE Upgrade 1.31.1
 For the current update, i've written above upgrade instructions.
 Worked flawlessly, though still with a bit of manual interaction in the webui...
