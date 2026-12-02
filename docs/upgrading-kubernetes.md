@@ -51,6 +51,7 @@ oci ce cluster get --cluster-id $(terraform output --raw k8s_cluster_id) \
 sed -i '' 's/default = "'$(terraform output --raw kubernetes_version)'"/default = "v1.36.4"/' _variables.tf
 
 # upgrades control plane + node pool config (~10 min)
+terraform plan
 terraform apply
 ```
 
